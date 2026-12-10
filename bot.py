@@ -17,6 +17,7 @@ from pathlib import Path
 
 import httpx
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -92,6 +93,10 @@ def extract_tokens(data: dict) -> tuple[str | None, str | None]:
 
 
 class AuthError(Exception):
+    pass
+
+
+class StockRateLimit(Exception):
     pass
 
 
@@ -188,9 +193,12 @@ class PfcClient:
                 continue
             if r.status_code == 404:
                 return None
+            if r.status_code == 429:
+                raise StockRateLimit
+            if r.status_code in (401, 403):
+                raise AuthError("кабинет отклонил доступ")
             if r.status_code >= 400:
-                raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
-            log.info("stock %s raw: %s", barcode, r.text[:1500])
+                raise RuntimeError(f"HTTP {r.status_code}")
             return r.json()
         raise AuthError("не удалось обновить вход")
 
@@ -206,16 +214,24 @@ def pick(d: dict, *keys, default=None):
     return default
 
 
-def format_stock(barcode: str, data: dict | None) -> str:
+def stock_total(data: dict | None) -> int | None:
     if not data:
+        return None
+    total = pick(data, "total")
+    if total is not None:
+        return int(total)
+    cells = data.get("cells") or []
+    if not cells and not data.get("card"):
+        return None
+    return sum(int(pick(cell, "quantity", "count", "qty", default=0) or 0) for cell in cells)
+
+
+def format_stock(barcode: str, data: dict | None) -> str:
+    total = stock_total(data)
+    if total is None:
         return f"По баркоду <code>{barcode}</code> на складе ничего не найдено."
     card = data.get("card") or {}
     cells = data.get("cells") or []
-    if not card and not cells:
-        return f"По баркоду <code>{barcode}</code> на складе ничего не найдено."
-    total = pick(data, "total", default=None)
-    if total is None:
-        total = sum(int(pick(c, "quantity", "count", "qty", default=0) or 0) for c in cells)
     name = pick(card, "name", "goods_name", "title", "subject_name", default="Товар")
     nm = pick(card, "nm_id", "nmId", "nm", "article")
     lines = [f"<b>{name}</b>"]
@@ -232,7 +248,9 @@ def format_stock(barcode: str, data: dict | None) -> str:
 
 # ---------- Telegram ----------
 dp = Dispatcher()
-BARCODE_RE = re.compile(r"^\d{6,20}$")
+BARCODE_RE = re.compile(r"[0-9]{6,20}")
+ROWS_PER_MESSAGE = 25  # Size of the reply, not a limit on the input.
+active_queries: set[int] = set()
 last_query: dict[int, float] = {}
 
 
@@ -262,7 +280,7 @@ def is_admin(m: Message) -> bool:
 async def start(m: Message):
     is_admin(m)
     log.info("/start from id=%s @%s", m.from_user.id, m.from_user.username)
-    await m.answer("Здравствуйте! Отправьте баркод товара — я покажу, сколько штук "
+    await m.answer("Здравствуйте! Отправьте баркод или список через запятую, пробел или новую строку. Покажу, сколько штук "
                    "лежит на ПФЦ (Тольятти, Новозаводская, 25В).")
 
 
@@ -313,31 +331,96 @@ async def status(m: Message):
                    f"{time.strftime('%d.%m %H:%M', time.localtime(exp))}.")
 
 
+def parse_barcodes(text: str) -> list[str]:
+    return [part for part in re.split(r"[,\s]+", text) if part]
+
+
+async def answer_chunk(m: Message, text: str) -> None:
+    try:
+        await m.answer(text)
+    except TelegramRetryAfter as error:
+        await asyncio.sleep(error.retry_after)
+        await m.answer(text)
+
+
+async def notify_stock_auth(bot: Bot) -> None:
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(admin_id, "⚠️ Бот потерял вход в кабинет. Сделайте /login.")
+        except Exception:
+            pass
+
+
+async def answer_batch(m: Message, bot: Bot, codes: list[str]) -> None:
+    results: dict[str, str] = {}
+    stopped: str | None = None
+    auth_failed = False
+    if len(codes) > ROWS_PER_MESSAGE:
+        await answer_chunk(m, f"Проверяю баркоды: {len(codes)}. Результаты придут частями.")
+    for start in range(0, len(codes), ROWS_PER_MESSAGE):
+        group = codes[start:start + ROWS_PER_MESSAGE]
+        rows = [f"<b>Остатки на ПФЦ · {start + 1}–{start + len(group)} из {len(codes)}</b>"]
+        for code in group:
+            if code not in results:
+                if stopped is not None:
+                    results[code] = f"не проверен: {stopped}"
+                else:
+                    try:
+                        data = await asyncio.wait_for(pfc.stock(code), timeout=30)
+                        total = stock_total(data)
+                        results[code] = "не найден" if total is None else f"{total} шт."
+                    except AuthError:
+                        stopped = "сервис временно недоступен"
+                        results[code] = stopped
+                        auth_failed = True
+                    except StockRateLimit:
+                        stopped = "склад ограничил запросы, повторите позже"
+                        results[code] = stopped
+                    except asyncio.TimeoutError:
+                        results[code] = "склад не ответил вовремя, повторите позже"
+                    except Exception as error:
+                        log.warning("stock batch lookup failed: %s", type(error).__name__)
+                        results[code] = "ошибка запроса, повторите позже"
+            rows.append(f"<code>{code}</code> — {results[code]}")
+        await answer_chunk(m, "\n".join(rows))
+    if auth_failed:
+        await notify_stock_auth(bot)
+
+
 @dp.message(F.text)
 async def barcode(m: Message, bot: Bot):
-    text = re.sub(r"\s+", "", m.text or "")
-    if not BARCODE_RE.match(text):
-        await m.answer("Пришлите баркод — только цифры, например <code>2051341177454</code>.")
+    codes = parse_barcodes(m.text or "")
+    if not codes or any(not BARCODE_RE.fullmatch(code) for code in codes):
+        await m.answer("Пришлите баркоды: от 6 до 20 цифр в каждом, через пробел, запятую или новую строку.")
+        return
+    if not m.from_user:
+        return
+    user_id = m.from_user.id
+    if user_id in active_queries:
+        await m.answer("Проверяю предыдущий запрос. Дождитесь ответа.")
         return
     now = time.time()
-    if now - last_query.get(m.from_user.id, 0) < 2:
+    if now - last_query.get(user_id, 0) < 2:
         return
-    last_query[m.from_user.id] = now
-    log.info("query %s from id=%s @%s", text, m.from_user.id, m.from_user.username)
+    last_query[user_id] = now
+    active_queries.add(user_id)
     try:
-        data = await pfc.stock(text)
-        await m.answer(format_stock(text, data), disable_web_page_preview=True)
-    except AuthError as e:
-        log.warning("auth problem: %s", e)
+        if len(codes) == 1:
+            code = codes[0]
+            await m.answer(format_stock(code, await pfc.stock(code)), disable_web_page_preview=True)
+        else:
+            await answer_batch(m, bot, codes)
+    except AuthError:
+        log.warning("stock authorization failed")
         await m.answer("Сервис временно недоступен, попробуйте позже.")
-        for a in ADMIN_IDS:
-            try:
-                await bot.send_message(a, f"⚠️ Бот потерял вход в кабинет ({e}). Сделайте /login.")
-            except Exception:
-                pass
-    except Exception as e:
-        log.exception("stock error")
-        await m.answer("Не получилось получить остатки, попробуйте ещё раз через минуту.")
+        await notify_stock_auth(bot)
+    except StockRateLimit:
+        await m.answer("Слишком много запросов к складу. Попробуйте позже.")
+    except Exception as error:
+        log.warning("stock lookup or reply failed: %s", type(error).__name__)
+        await m.answer("Не получилось закончить проверку. Попробуйте ещё раз через минуту.")
+    finally:
+        active_queries.discard(user_id)
 
 
 async def keepalive(bot: Bot):
